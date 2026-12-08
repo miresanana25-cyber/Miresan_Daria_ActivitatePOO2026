@@ -1,0 +1,133 @@
+// Cuaternioane ternare sau nonioni: q1^3 = q2^3 = 1, q2*q1 = w*q1*q2,
+// unde w^3 = 1, w != 1. Calcule exacte in Z[w], fara erori de rotunjire.
+#include <array>
+#include <iostream>
+#include <random>
+#include <string>
+
+// Intreg Eisenstein a + b*w, cu w^2 = -1 - w
+struct Eisenstein {
+    long long a, b;
+    Eisenstein(long long a = 0, long long b = 0) : a(a), b(b) {}
+
+    Eisenstein operator+(Eisenstein o) const { return {a + o.a, b + o.b}; }
+    Eisenstein operator-(Eisenstein o) const { return {a - o.a, b - o.b}; }
+    Eisenstein operator*(Eisenstein o) const {
+        return {a * o.a - b * o.b, a * o.b + b * o.a - b * o.b};
+    }
+    bool operator==(Eisenstein o) const { return a == o.a && b == o.b; }
+
+    std::string str() const {
+        return "(" + std::to_string(a) + (b < 0 ? " - " : " + ") +
+               std::to_string(b < 0 ? -b : b) + "w)";
+    }
+};
+
+// Element x = suma c[i][k] * q1^i * q2^k, cu i, k in {0,1,2}
+class Nonion {
+    std::array<std::array<Eisenstein, 3>, 3> c{};
+
+public:
+    static Nonion basis(int i, int k, Eisenstein coef = 1) {
+        Nonion x;
+        x.c[i][k] = coef;
+        return x;
+    }
+    static Nonion scalar(Eisenstein s) { return basis(0, 0, s); }
+
+    Eisenstein scalarPart() const { return c[0][0]; }
+
+    Nonion operator+(const Nonion& o) const {
+        Nonion r;
+        for (int i = 0; i < 3; i++)
+            for (int k = 0; k < 3; k++) r.c[i][k] = c[i][k] + o.c[i][k];
+        return r;
+    }
+    Nonion operator-(const Nonion& o) const { return *this + scalar(-1) * o; }
+
+    Nonion operator*(const Nonion& o) const {
+        const Eisenstein w[3] = {{1, 0}, {0, 1}, {-1, -1}};
+        Nonion r;
+        for (int i = 0; i < 3; i++)
+            for (int k = 0; k < 3; k++)
+                for (int m = 0; m < 3; m++)
+                    for (int n = 0; n < 3; n++) {
+                        // q2^k * q1^m = w^(k*m) * q1^m * q2^k
+                        Eisenstein& t = r.c[(i + m) % 3][(k + n) % 3];
+                        t = t + w[(k * m) % 3] * c[i][k] * o.c[m][n];
+                    }
+        return r;
+    }
+    bool operator==(const Nonion& o) const { return c == o.c; }
+
+    // Urma redusa (urma matricei 3x3)
+    Eisenstein trace() const { return Eisenstein(3) * c[0][0]; }
+
+    // Adjuncta: x * adj(x) = N(x)   (teorema Cayley-Hamilton)
+    Nonion adjugate() const {
+        Nonion x2 = *this * *this;
+        Eisenstein t = trace();
+        Eisenstein d = t * t - x2.trace();
+        Eisenstein s(d.a / 2, d.b / 2);   // impartire exacta
+        return x2 - scalar(t) * *this + scalar(s);
+    }
+
+    // Norma redusa (determinantul): x inversabil <=> N(x) != 0
+    Eisenstein norm() const { return (*this * adjugate()).scalarPart(); }
+
+    std::string str() const {
+        std::string out;
+        for (int i = 0; i < 3; i++)
+            for (int k = 0; k < 3; k++) {
+                if (c[i][k] == Eisenstein(0)) continue;
+                if (!out.empty()) out += " + ";
+                out += c[i][k].str();
+                if (i) out += " q1^" + std::to_string(i);
+                if (k) out += " q2^" + std::to_string(k);
+            }
+        return out.empty() ? "0" : out;
+    }
+};
+
+// Comutatorul ternar [x,y,z]
+Nonion ternaryCommutator(const Nonion& x, const Nonion& y, const Nonion& z) {
+    return x*y*z + y*z*x + z*x*y - x*z*y - z*y*x - y*x*z;
+}
+
+Nonion randomNonion(std::mt19937& gen) {
+    std::uniform_int_distribution<int> d(-5, 5);
+    Nonion x;
+    for (int i = 0; i < 3; i++)
+        for (int k = 0; k < 3; k++) {
+            int a = d(gen), b = d(gen);
+            x = x + Nonion::basis(i, k, {a, b});
+        }
+    return x;
+}
+
+int main() {
+    Nonion q1 = Nonion::basis(1, 0), q2 = Nonion::basis(0, 1);
+    Nonion one = Nonion::scalar(1), w = Nonion::scalar({0, 1});
+
+    std::cout << "q1^3 = " << (q1*q1*q1).str() << "\n";
+    std::cout << "q2^3 = " << (q2*q2*q2).str() << "\n";
+    std::cout << "q2*q1 = " << (q2*q1).str() << "\n";
+    std::cout << "[1,q1,q2] = " << ternaryCommutator(one, q1, q2).str() << "\n\n";
+
+    Nonion x = one + q1 + q2;
+    std::cout << "x = " << x.str() << "\n";
+    std::cout << "N(x) = " << x.norm().str() << "\n";
+    std::cout << "adj(x) = " << x.adjugate().str() << "\n\n";
+
+    // Verificare numerica a proprietatilor pe elemente aleatoare
+    std::mt19937 gen(42);
+    int failures = 0;
+    for (int test = 0; test < 1000; test++) {
+        Nonion a = randomNonion(gen), b = randomNonion(gen), c = randomNonion(gen);
+        if (!((a*b)*c == a*(b*c))) failures++;                       // asociativitate
+        if (!((a*b).norm() == a.norm() * b.norm())) failures++;      // N multiplicativa
+        if (!(a*a.adjugate() == Nonion::scalar(a.norm()))) failures++;
+    }
+    std::cout << "1000 teste aleatoare, erori: " << failures << "\n";
+    std::cout << "q2*q1 == w*q1*q2: " << (q2*q1 == w*q1*q2 ? "da" : "nu") << "\n";
+}
