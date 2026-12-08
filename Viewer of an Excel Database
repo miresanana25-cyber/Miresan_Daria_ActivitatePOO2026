@@ -1,0 +1,302 @@
+// Viewer of an Excel Database
+// Loads a table saved from Excel as CSV, shows it, and searches in it what the user wants.
+
+#include <algorithm>
+#include <cctype>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+using namespace std;
+
+// Small text helpers
+class Text {
+public:
+    static string trim(const string& s) {
+        size_t start = s.find_first_not_of(" \t\r\n");
+        if (start == string::npos) return "";
+        size_t end = s.find_last_not_of(" \t\r\n");
+        return s.substr(start, end - start + 1);
+    }
+
+    static string lower(string s) {
+        for (char& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        return s;
+    }
+
+    // Counts characters, not bytes, so UTF-8 letters (ă, ș, ț) stay aligned
+    static size_t width(const string& s) {
+        size_t n = 0;
+        for (unsigned char c : s)
+            if ((c & 0xC0) != 0x80) n++;
+        return n;
+    }
+};
+
+// Reads a CSV file into rows of cells
+class CsvReader {
+private:
+    // Excel uses ',' or ';' (depending on regional settings), or TAB
+    static char detectDelimiter(const string& data) {
+        int commas = 0, semicolons = 0, tabs = 0;
+        bool quoted = false;
+        for (char c : data) {
+            if (c == '"') quoted = !quoted;
+            if (quoted) continue;
+            if (c == '\n') break;   // only the header line matters
+            if (c == ',') commas++;
+            if (c == ';') semicolons++;
+            if (c == '\t') tabs++;
+        }
+        if (tabs > commas && tabs > semicolons) return '\t';
+        return semicolons > commas ? ';' : ',';
+    }
+
+public:
+    static bool read(const string& path, vector<vector<string>>& rows, string& error) {
+        ifstream file(path, ios::binary);
+        if (!file) {
+            error = "Cannot open the file. Check the name and the folder.";
+            return false;
+        }
+
+        string data((istreambuf_iterator<char>(file)), istreambuf_iterator<char>());
+
+        if (data.compare(0, 2, "PK") == 0) {
+            error = "This is an .xlsx file. In Excel use File > Save As > CSV first.";
+            return false;
+        }
+        if (data.compare(0, 3, "\xEF\xBB\xBF") == 0) data.erase(0, 3);  // UTF-8 BOM
+
+        char delimiter = detectDelimiter(data);
+        vector<string> row;
+        string cell;
+        bool quoted = false;
+
+        auto endCell = [&]() {
+            row.push_back(Text::trim(cell));
+            cell.clear();
+        };
+        auto endRow = [&]() {
+            endCell();
+            bool empty = all_of(row.begin(), row.end(),
+                                [](const string& s) { return s.empty(); });
+            if (!empty) rows.push_back(row);
+            row.clear();
+        };
+
+        for (size_t i = 0; i < data.size(); i++) {
+            char c = data[i];
+            if (quoted) {
+                if (c == '"' && i + 1 < data.size() && data[i + 1] == '"') {
+                    cell += '"';    // "" means a real quote
+                    i++;
+                } else if (c == '"') {
+                    quoted = false;
+                } else {
+                    cell += (c == '\n' || c == '\r') ? ' ' : c;
+                }
+            } else if (c == '"' && cell.empty()) {
+                quoted = true;
+            } else if (c == delimiter) {
+                endCell();
+            } else if (c == '\n') {
+                endRow();
+            } else if (c != '\r') {
+                cell += c;
+            }
+        }
+        if (!cell.empty() || !row.empty()) endRow();
+
+        if (rows.empty()) {
+            error = "The file is empty.";
+            return false;
+        }
+        return true;
+    }
+};
+
+// One line of the database
+class Record {
+private:
+    vector<string> cells;
+
+public:
+    explicit Record(const vector<string>& values) : cells(values) {}
+
+    const string& get(size_t column) const { return cells[column]; }
+
+    // column = -1 means search in all columns
+    bool matches(const string& term, int column) const {
+        string wanted = Text::lower(term);
+        for (size_t i = 0; i < cells.size(); i++) {
+            if (column != -1 && static_cast<int>(i) != column) continue;
+            if (Text::lower(cells[i]).find(wanted) != string::npos) return true;
+        }
+        return false;
+    }
+};
+
+// The whole table: headers + records
+class Table {
+private:
+    vector<string> headers;
+    vector<Record> records;
+
+    void printLine(const vector<size_t>& widths) const {
+        cout << '+';
+        for (size_t w : widths) cout << string(w + 2, '-') << '+';
+        cout << '\n';
+    }
+
+    void printCells(const vector<string>& cells, const vector<size_t>& widths) const {
+        cout << '|';
+        for (size_t i = 0; i < cells.size(); i++)
+            cout << ' ' << cells[i] << string(widths[i] - Text::width(cells[i]), ' ') << " |";
+        cout << '\n';
+    }
+
+    void print(const vector<const Record*>& list) const {
+        vector<size_t> widths;
+        for (const string& h : headers) widths.push_back(Text::width(h));
+        for (const Record* r : list)
+            for (size_t i = 0; i < headers.size(); i++)
+                widths[i] = max(widths[i], Text::width(r->get(i)));
+
+        printLine(widths);
+        printCells(headers, widths);
+        printLine(widths);
+        for (const Record* r : list) {
+            vector<string> cells;
+            for (size_t i = 0; i < headers.size(); i++) cells.push_back(r->get(i));
+            printCells(cells, widths);
+        }
+        printLine(widths);
+    }
+
+public:
+    bool load(const string& path, string& error) {
+        vector<vector<string>> rows;
+        if (!CsvReader::read(path, rows, error)) return false;
+
+        size_t columns = 0;
+        for (const auto& row : rows) columns = max(columns, row.size());
+
+        headers = rows[0];
+        headers.resize(columns);
+        for (size_t i = 0; i < columns; i++)
+            if (headers[i].empty()) headers[i] = "Column " + to_string(i + 1);
+
+        records.clear();
+        for (size_t i = 1; i < rows.size(); i++) {
+            rows[i].resize(columns);    // fill missing cells
+            records.emplace_back(rows[i]);
+        }
+        return true;
+    }
+
+    size_t size() const { return records.size(); }
+    size_t columnCount() const { return headers.size(); }
+
+    void show() const {
+        vector<const Record*> all;
+        for (const Record& r : records) all.push_back(&r);
+        print(all);
+        cout << records.size() << " record(s)\n";
+    }
+
+    void showColumns() const {
+        cout << "  0. All columns\n";
+        for (size_t i = 0; i < headers.size(); i++)
+            cout << "  " << i + 1 << ". " << headers[i] << '\n';
+    }
+
+    void search(const string& term, int column) const {
+        vector<const Record*> found;
+        for (const Record& r : records)
+            if (r.matches(term, column)) found.push_back(&r);
+
+        if (found.empty()) {
+            cout << "Nothing found for \"" << term << "\".\n";
+            return;
+        }
+        print(found);
+        cout << found.size() << " result(s)\n";
+    }
+};
+
+// Handles the interaction with the user
+class Application {
+private:
+    Table table;
+
+    // Returns false when there is no more input
+    static bool ask(const string& question, string& answer) {
+        cout << question;
+        if (!getline(cin, answer)) return false;
+        answer = Text::trim(answer);
+        return true;
+    }
+
+    bool loadDatabase() {
+        string path, error;
+        while (ask("\nEnter the CSV file path (or 'exit'): ", path)) {
+            if (Text::lower(path) == "exit") return false;
+
+            // Dragging a file into the terminal often adds quotes
+            if (path.size() >= 2 && (path.front() == '"' || path.front() == '\'')
+                && path.back() == path.front())
+                path = path.substr(1, path.size() - 2);
+
+            if (table.load(path, error)) return true;
+            cout << "Error: " << error << '\n';
+        }
+        return false;
+    }
+
+    void searchLoop() {
+        string choice, term;
+        while (true) {
+            cout << "\nSearch in which column?\n";
+            table.showColumns();
+            if (!ask("Number (or 'exit'): ", choice) || Text::lower(choice) == "exit") return;
+
+            int number = -1;
+            if (!choice.empty() && choice.size() < 6
+                && choice.find_first_not_of("0123456789") == string::npos)
+                number = stoi(choice);
+
+            if (number < 0 || number > static_cast<int>(table.columnCount())) {
+                cout << "Invalid choice.\n";
+                continue;
+            }
+
+            if (!ask("Search for: ", term)) return;
+            if (term.empty()) continue;
+
+            table.search(term, number - 1);
+        }
+    }
+
+public:
+    void run() {
+        cout << "=== Excel Database Viewer ===\n"
+             << "In Excel: File > Save As > CSV UTF-8\n";
+        if (!loadDatabase()) return;
+
+        cout << '\n';
+        table.show();
+        searchLoop();
+        cout << "Goodbye!\n";
+    }
+};
+
+int main() {
+#ifdef _WIN32
+    system("chcp 65001 > nul");     // show UTF-8 characters on Windows
+#endif
+    Application app;
+    app.run();
+    return 0;
+}
