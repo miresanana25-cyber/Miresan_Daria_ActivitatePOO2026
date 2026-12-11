@@ -1,0 +1,138 @@
+// main.cpp - command line front-end for the Wake-on-LAN sender
+#include "wol.hpp"
+
+#include <cerrno>
+#include <cstdlib>
+#include <iostream>
+#include <string>
+
+namespace {
+
+constexpr const char* kDefaultBroadcast = "255.255.255.255";
+constexpr int         kDefaultPort      = 9;
+
+void usage(const char* prog) {
+    std::cout <<
+        "Wake-on-LAN sender\n"
+        "\n"
+        "Usage:\n"
+        "  " << prog << " <MAC> [options]\n"
+        "\n"
+        "Arguments:\n"
+        "  <MAC>              MAC address of the PC to wake\n"
+        "                     (AA:BB:CC:DD:EE:FF, AA-BB-CC-DD-EE-FF or AABBCCDDEEFF)\n"
+        "\n"
+        "Options:\n"
+        "  -b, --broadcast IP  Broadcast/target IPv4 address (default " << kDefaultBroadcast << ")\n"
+        "  -p, --port N        UDP port, usually 7 or 9 (default " << kDefaultPort << ")\n"
+        "  -c, --count N       Send the packet N times (default 1)\n"
+        "  -h, --help          Show this help\n"
+        "\n"
+        "Exit codes: 0 success, 1 transmission error, 2 bad arguments.\n"
+        "\n"
+        "Example:\n"
+        "  " << prog << " 00:11:22:33:44:55 -b 192.168.1.255\n";
+}
+
+bool parse_int(const std::string& s, int& out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    errno = 0;
+    long v = std::strtol(s.c_str(), &end, 10);
+    if (errno != 0 || *end != '\0' || v < -1000000 || v > 1000000) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const char* prog = argc > 0 ? argv[0] : "wol";
+
+    std::string mac_text;
+    std::string broadcast = kDefaultBroadcast;
+    int port  = kDefaultPort;
+    int count = 1;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+
+        auto need_value = [&](const char* name) -> const char* {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: option " << name << " requires a value.\n";
+                return nullptr;
+            }
+            return argv[++i];
+        };
+
+        if (a == "-h" || a == "--help") {
+            usage(prog);
+            return 0;
+        } else if (a == "-b" || a == "--broadcast") {
+            const char* v = need_value(a.c_str());
+            if (!v) return 2;
+            broadcast = v;
+        } else if (a == "-p" || a == "--port") {
+            const char* v = need_value(a.c_str());
+            if (!v) return 2;
+            if (!parse_int(v, port)) {
+                std::cerr << "Error: '" << v << "' is not a valid port number.\n";
+                return 2;
+            }
+        } else if (a == "-c" || a == "--count") {
+            const char* v = need_value(a.c_str());
+            if (!v) return 2;
+            if (!parse_int(v, count) || count < 1 || count > 100) {
+                std::cerr << "Error: count must be a number between 1 and 100.\n";
+                return 2;
+            }
+        } else if (!a.empty() && a[0] == '-') {
+            std::cerr << "Error: unknown option '" << a << "'.\n\n";
+            usage(prog);
+            return 2;
+        } else if (mac_text.empty()) {
+            mac_text = a;
+        } else {
+            std::cerr << "Error: unexpected extra argument '" << a << "'.\n";
+            return 2;
+        }
+    }
+
+    if (mac_text.empty()) {
+        std::cerr << "Error: no MAC address given.\n\n";
+        usage(prog);
+        return 2;
+    }
+
+    wol::MacAddress mac{};
+    if (auto r = wol::parse_mac(mac_text, mac); !r.ok()) {
+        std::cerr << "Error: " << r.message << "\n";
+        return 2;
+    }
+
+    std::cout << "Target MAC : " << wol::format_mac(mac) << "\n"
+              << "Destination: " << broadcast << ":" << port << " (UDP)\n";
+
+    int failures = 0;
+    for (int n = 1; n <= count; ++n) {
+        wol::Result r = wol::send_magic_packet(mac, broadcast, port);
+        if (r.ok()) {
+            std::cout << "[" << n << "/" << count << "] Magic packet sent (102 bytes).\n";
+        } else {
+            std::cerr << "[" << n << "/" << count << "] Error: " << r.message << "\n";
+            ++failures;
+            // Argument-type errors will never succeed on retry.
+            if (r.code == wol::Error::InvalidAddress || r.code == wol::Error::InvalidPort)
+                return 2;
+        }
+    }
+
+    if (failures) {
+        std::cerr << failures << " of " << count << " transmission(s) failed.\n";
+        return 1;
+    }
+
+    std::cout << "Done. If the PC does not wake, check that Wake-on-LAN is enabled in its\n"
+                 "BIOS/UEFI and network adapter settings, and that the broadcast address is correct.\n";
+    return 0;
+}
